@@ -2,9 +2,13 @@
 
 See the processes running on your computer, which ones started each other, and which ones communicate. Daemon Swarm runs from one Python file and opens an interactive map in your browser.
 
-![Process tree with four colored families and circles sized by memory use](preview.png)
+| [Process tree](preview.png) | [Channels](preview-channels.png) |
+| --- | --- |
+| [![Process families linked by parent and sibling relationships](preview.png)](preview.png) | [![App windows, TCP connections, pipes, and shared memory](preview-channels.png)](preview-channels.png) |
+| **[Traffic](preview-traffic.png)** | **[All](preview-all.png)** |
+| [![Transfer arrows and apps that recently received input](preview-traffic.png)](preview-traffic.png) | [![Process families, channels, and traffic together](preview-all.png)](preview-all.png) |
 
-*Example with 320 simulated processes.*
+*The same 320 simulated processes in all four views. Select any preview to see it at full size.*
 
 ## Run it
 
