@@ -1,0 +1,61 @@
+# Daemon Swarm
+
+See the processes running on your computer, which ones started each other, and which ones communicate. Daemon Swarm runs from one Python file and opens an interactive map in your browser.
+
+![Process tree with four colored families and circles sized by memory use](preview.png)
+
+*Example with 320 simulated processes.*
+
+## Run it
+
+Download [daemon-swarm.py](daemon-swarm.py) and run it with Python 3.9 or newer. No third-party Python packages are required.
+
+**Windows**
+
+```powershell
+py daemon-swarm.py
+```
+
+**macOS and Linux**
+
+```sh
+python3 daemon-swarm.py
+```
+
+If you use [uv](https://docs.astral.sh/uv/), `uv run --no-project daemon-swarm.py` also works.
+
+The browser opens automatically. Use `--no-browser` to print the local URL instead. Press Ctrl+C in the terminal to stop the server.
+
+## Read the map
+
+Each live process has a circle. Its area above a small minimum represents resident memory. A hollow circle means memory usage is unavailable. The outer ring shows CPU use relative to one core. Shared pages can count toward more than one process.
+
+| View | What it shows |
+| --- | --- |
+| Process tree | Parent and sibling relationships inferred from process snapshots. Colors identify families. |
+| Channels | Open connections and shared resources that could carry data. The top row identifies apps with windows. |
+| Traffic | Observed transfers and estimates of which foreground apps received input. The arrows show direction. |
+| All | Process relationships, channels, and traffic on the same map. |
+
+Search by name or PID, click a process to inspect its neighbors, or click a line for details. Drag to pan and scroll to zoom. Toggle layers to follow one kind of connection. The clustering slider pulls communicating processes closer together.
+
+The display refreshes every five seconds by default. Choose **Live**, **1 min**, **5 min**, or **30 min** to change how much history is shown. Dashed circles represent past processes. **Expand past** separates historical instances grouped by name.
+
+## Coverage and permissions
+
+Start with ordinary user permissions. Open **Coverage** to see which sources are working on your machine. Short-lived processes and transfers can be missed, and an open channel alone does not establish that data moved.
+
+- **Windows** uses a helper for pipes and shared sections. On 64-bit Windows, `py daemon-swarm.py --admin` requests elevation for the helper to enable additional event tracing, including ALPC. You can decline and keep the standard view.
+- **Linux** uses procfs and socket diagnostics. Window and input coverage depends on the desktop session and compositor.
+- **macOS** uses system facilities including libproc, lsof, nettop, Quartz, and AppKit.
+
+On Linux and macOS, traffic is estimated from changes in receive counters. Both local endpoints must be identifiable. Run with `--check` on either system to test the available collectors.
+
+## Privacy
+
+The server listens on the IPv4 loopback interface. Keep the printed session URL private. The map includes process names, PIDs, resource usage, and local communication metadata. History is held in memory for up to 30 minutes. Daemon Swarm does not record message contents, keystrokes, or window titles. Review screenshots before sharing them.
+
+## License
+
+[MIT](LICENSE). The license is also included in the standalone script.
+
