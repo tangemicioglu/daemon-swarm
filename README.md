@@ -47,6 +47,14 @@ Search by name or PID, click a process to inspect its neighbors, or click a line
 
 The display refreshes every five seconds by default. Choose **Live**, **1 min**, **5 min**, or **30 min** to change how much history is shown. Dashed circles represent past processes. **Expand past** separates historical instances grouped by name.
 
+### Reading the Channels view
+
+- **Dashed links** show likely endpoint holders. Linux can distinguish a pipe's write and read ends. macOS pairs reciprocal pipe and Unix socket endpoints. Both systems prefer exclusive holders and collapse inherited copies within a family. Very ambiguous pairings are skipped. Windows can infer a peer when only one of the two original pipe endpoints belongs to an ancestor. These roles describe possible communication. Only Traffic reports observed activity.
+- **Gold diamonds** mark shared memory. A hollow diamond groups objects with identical holders and can include smaller sets contained in a single larger group. Select it to see how many objects each process holds. **Expand memory** restores the individual objects. Overlapping groups without a clear parent remain separate.
+- **Snapshot timing** varies by platform. After the first pass, Daemon Swarm spreads Linux memory-map reads, macOS descriptor checks and Windows handle snapshots across each sweep. A sweep normally completes about every 16 seconds on Linux and macOS or 20 seconds on Windows. The display refreshes independently. Short-lived channels can disappear between samples.
+
+New processes settle near their parent when space allows. Larger changes to the graph can still rearrange the map.
+
 ## Coverage and permissions
 
 Start with ordinary user permissions. Open **Coverage** to see which sources are working on your machine. Short-lived processes and transfers can be missed, and an open channel alone does not establish that data moved.

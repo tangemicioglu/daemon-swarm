@@ -21,7 +21,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Daemon Swarm 1.13 | A local, read-only, live process map.
+"""Daemon Swarm 1.14 | A local, read-only, live process map.
 
 Run with Python 3.9+ on Windows, Linux or macOS. No packages required.
     Windows: py daemon-swarm.py
@@ -472,6 +472,9 @@ class NamedObjects:
                 if self.client(ref,C.byref(a)) and self.server(ref,C.byref(b)):
                     if a.value!=b.value and pid in (a.value,b.value):
                         peer=("pipe",b.value if pid==a.value else a.value)
+                    elif a.value!=b.value and a.value and b.value:
+                        # A third holder may have inherited either endpoint.
+                        peer=("holder",(a.value,b.value))
                     elif a.value==b.value and a.value!=pid:
                         peer=("inherited",a.value)
                 else:
@@ -749,14 +752,38 @@ def elevated():
     return bool(C.WinDLL("shell32").IsUserAnAdmin())
 
 
-def object_scan(api, rows, exclude, salt):
+def paced(items, span=0, wait=time.sleep):
+    """Spread one sweep across small batches. Publish only a completed sweep."""
+    start=time.monotonic()
+    total=len(items)
+    step=max(1,(total+31)//32)
+    for i,item in enumerate(items):
+        if span and i and i%step==0:
+            delay=start+span*i/total-time.monotonic()
+            if delay>0 and wait(delay):
+                raise InterruptedError('Scan cancelled')
+        yield item
+
+
+def ancestor(parent, child, parents):
+    seen=set()
+    while child in parents and child not in seen:
+        seen.add(child)
+        child=parents[child]
+        if child==parent:return True
+    return False
+
+
+def object_scan(api, rows, exclude, salt, span=0):
     session = api.session_id(os.getpid())
     if session is None:
         raise OSError("session unknown")
+    rows=list(rows)
     stamp = {p:t for p,_,_,t,_,_ in rows if p not in exclude and api.session_id(p)==session}
     sections = defaultdict(set)
     status, links = {}, set()
-    for p,t in stamp.items():
+    parents={p:q for p,q,*_ in rows if stamp.get(q) and stamp.get(p) and stamp[q]<=stamp[p] and p!=q}
+    for p,t in paced(stamp.items(),span):
         if not t:
             status[p]=[None,5]
             continue
@@ -766,11 +793,20 @@ def object_scan(api, rows, exclude, salt):
             if kind=="section":
                 alias = hashlib.blake2s(value.encode("utf-16le","surrogatepass"),key=salt,digest_size=8).hexdigest()
                 sections[alias].add(p)
+            elif kind=="holder":
+                # Client/server IDs describe openers, not data direction. Only
+                # infer a peer if exactly one opener is in this holder's lineage.
+                a,b=value
+                if stamp.get(a) and stamp.get(b):
+                    left,right=ancestor(a,p,parents),ancestor(b,p,parents)
+                    if left!=right:
+                        q=b if left else a
+                        links.add(("inherited",min(p,q),max(p,q)))
             elif stamp.get(value) and value!=p:
                 if kind=="inherited" and stamp[value]>t:
                     continue
                 links.add((kind,min(p,value),max(p,value)))
-        time.sleep(.009)
+        if not span:time.sleep(.009)
     for alias,holders in sections.items():
         if len(holders)>1:
             links.update(("section",p,alias) for p in holders)
@@ -782,10 +818,13 @@ def snapshot_worker(exclude, output):
         api=NamedObjects()
         reader=windows_reader()
         salt=secrets.token_bytes(16)
+        # Bootstrap immediately, then space PSS snapshots over the cycle.
+        output.put(object_scan(api,reader(),exclude,salt))
         while True:
-            started=time.monotonic()
-            output.put(object_scan(api,reader(),exclude,salt))
-            time.sleep(max(6,20-(time.monotonic()-started)))
+            start=time.monotonic()
+            time.sleep(6)
+            output.put(object_scan(api,reader(),exclude,salt,span=13))
+            time.sleep(max(0,20-(time.monotonic()-start)))
     except Exception:
         output.put(dict(error="snapshot unavailable"))
 
@@ -1100,8 +1139,41 @@ class Resources:
         self.held[kind,identity].add(pid)
         if peer:self.mates[kind,identity]=peer
 
-    def finish(self):
+    def finish(self,rows=()):
+        # Only collapse descendants on the SAME resource and endpoint.
+        # Distinct pipes to the same process are separate evidence.
+        births={p:int(key.split(".",1)[1]) for key,p,*_ in rows if key.partition(".")[2].isdigit()}
+        parents={p:q for _,p,q,*_ in rows if q in births and p in births and births[q]<=births[p] and q!=p}
         links=set()
+        directions=set()
+        def roots(side):
+            if len(side)<2:return side
+            out=set()
+            for p in side:
+                q=p
+                seen=set()
+                while q in parents and q not in seen:
+                    seen.add(q)
+                    q=parents[q]
+                    if q in side:break
+                else:out.add(p)
+            return out
+        def pair(kind,left,right,directed=False):
+            inferred=len(left)>1 or len(right)>1
+            # Prefer exclusive holders over processes retaining both ends.
+            a,b=roots(left-right or left),roots(right-left or right)
+            if len(a)*len(b)>16:
+                self.truncated=True
+                return
+            for p in a:
+                for q in b:
+                    if p==q:continue
+                    edge=kind
+                    if inferred:
+                        edge="inherited" if kind=="pipe" else "unix_shared"
+                    links.add((edge,min(p,q),max(p,q)))
+                    if directed and not (p in right and q in left):
+                        directions.add((edge,p,q))
         for (kind,key),members in self.held.items():
             if len(links)>=10000:
                 self.truncated=True
@@ -1115,16 +1187,14 @@ class Resources:
             peer=self.mates.get((kind,key))
             if peer:
                 if self.mates.get((kind,peer))!=key:continue
-                others=self.held.get((kind,peer),())
-                if len(members)==len(others)==1:
-                    a,b=next(iter(members)),next(iter(others))
-                    if a!=b:links.add((kind,min(a,b),max(a,b)))
-            elif kind=="pipe" and len(members)==2:
-                a,b=sorted(members)
-                left,right=self.pipe_modes[key,a],self.pipe_modes[key,b]
-                if (left&1 and right&2) or (left&2 and right&1):
-                    links.add((kind,a,b))
-        return dict(links=sorted(links)[:10000],status=self.status,unix=self.unix,
+                if key<peer:
+                    pair(kind,members,self.held.get((kind,peer),set()))
+            elif kind=="pipe" and len(members)>1:
+                writers={p for p in members if self.pipe_modes[key,p]&2}
+                readers={p for p in members if self.pipe_modes[key,p]&1}
+                pair(kind,writers,readers,True)
+        one_way={(k,a,b) for k,a,b in directions if (k,b,a) not in directions}
+        return dict(links=sorted(links)[:10000],directions=one_way,status=self.status,unix=self.unix,
                     limited=self.truncated or len(links)>10000)
 
 
@@ -1135,13 +1205,8 @@ def linux_mapping(line):
         return fields[3],fields[4]
 
 
-def linux_resources(rows,salt,root="/proc",diag=diag_messages):
+def linux_resources(rows,salt,root="/proc",diag=diag_messages,span=0,wait=time.sleep):
     bag=Resources(salt)
-    try:
-        peers=dict(v for v in (linux_peer(d) for d in diag(1)) if v)
-    except (OSError,AttributeError,struct.error):
-        peers={}
-        bag.unix="unavailable"
     fifo=stat.S_ISFIFO
     def pipe(base,fd,identity,p):
         # Two inherited readers of the same pipe cannot talk to one another.
@@ -1156,16 +1221,43 @@ def linux_resources(rows,salt,root="/proc",diag=diag_messages):
                         bag.add("pipe",identity,p)
                         bag.pipe_modes[identity,p]|=(1,2,3)[mode]
                     return
-    for key,p,*_ in rows:
-        if p==os.getpid():continue
-        base=os.path.join(root,str(p))
-        code=0
+    def identity(base,key,p):
         try:
-            if os.stat(base).st_uid!=os.getuid():continue
+            if os.stat(base).st_uid!=os.getuid():return None
             with open(base+"/stat",errors="replace") as f:
                 birth=int(f.read().rpartition(")")[2].split()[19])
-            if key!=f"{p}.{birth}":continue
-        except (OSError,IndexError,ValueError):continue
+            return birth if key==f"{p}.{birth}" else None
+        except (OSError,IndexError,ValueError):return None
+
+    # Stagger the costly reads, but keep socket diagnostics and the fd walk
+    # together. Never carry a mapping across a failed read or a PID change.
+    mapped={}
+    for key,p,*_ in paced(rows,span,wait):
+        if p==os.getpid():continue
+        base=os.path.join(root,str(p))
+        if identity(base,key,p) is None:continue
+        code=0
+        try:
+            with open(base+"/maps",errors="replace") as maps:
+                for i,line in enumerate(maps):
+                    if i>=20000:
+                        code=299
+                        break
+                    shared=linux_mapping(line)
+                    if shared:bag.add("section",shared,p)
+        except OSError:code=299
+        mapped[p]=code
+    try:
+        peers=dict(v for v in (linux_peer(d) for d in diag(1)) if v)
+    except (OSError,AttributeError,struct.error):
+        peers={}
+        bag.unix="unavailable"
+    for key,p,*_ in rows:
+        if p not in mapped:continue
+        base=os.path.join(root,str(p))
+        birth=identity(base,key,p)
+        if birth is None:continue
+        code=mapped[p]
         try:
             with os.scandir(base+"/fd") as files:
                 for i,entry in enumerate(files):
@@ -1183,21 +1275,9 @@ def linux_resources(rows,salt,root="/proc",diag=diag_messages):
                             info=entry.stat()
                             if fifo(info.st_mode):pipe(base,entry.name,(info.st_dev,info.st_ino),p)
                     except (OSError,ValueError):code=299
-        except OSError:code=5
-        try:
-            with open(base+"/maps",errors="replace") as maps:
-                for i,line in enumerate(maps):
-                    if i>=20000:
-                        code=299
-                        break
-                    shared=linux_mapping(line)
-                    if shared:bag.add("section",shared,p)
-            if code==5:code=299
-        except OSError:
-            if code!=5:code=299
+        except OSError:code=5 if code else 299
         bag.status[p]=[birth,code]
-    return bag.finish()
-
+    return bag.finish(rows)
 
 
 def mac_resource(bag,pid,flavor,buf):
@@ -1218,7 +1298,7 @@ def mac_resource(bag,pid,flavor,buf):
             if handle and peer:bag.add("unix",handle,pid,peer)
 
 
-def mac_resources(rows,salt):
+def mac_resources(rows,salt,span=0,wait=time.sleep):
     if C.sizeof(C.c_void_p)!=8:raise OSError("Unsupported ABI")
     lib=C.CDLL("/usr/lib/libproc.dylib",use_errno=True)
     fields,detail=lib.proc_pidinfo,lib.proc_pidfdinfo
@@ -1229,7 +1309,7 @@ def mac_resources(rows,salt):
     bag=Resources(salt)
     listing=C.create_string_buffer(4096*8)
     buf=C.create_string_buffer(2048)
-    for key,p,*_ in rows:
+    for key,p,*_ in paced(rows,span,wait):
         if not p or p==os.getpid():continue
         birth=int(key.split(".",1)[1])
         used=fields(p,1,0,listing,len(listing))
@@ -1246,21 +1326,27 @@ def mac_resources(rows,salt):
                 continue
             mac_resource(bag,p,flavor,buf[:n])
         bag.status[p]=[birth,code]
-    return bag.finish()
+    return bag.finish(rows)
 
 
 def unix_objects(sampler,monitor,done):
     salt=secrets.token_bytes(16)
     scan=mac_resources if sys.platform=="darwin" else linux_resources
+    span=0
     while not done.is_set():
         began=time.monotonic()
         try:
-            result=scan(sampler.sample(parsed=True),salt)
+            result=scan(sampler.sample(parsed=True),salt,span=span,wait=done.wait)
+            if done.is_set():return
+            owners=sampler.sample(parsed=True)
         except (OSError,AttributeError,ValueError,IndexError,RuntimeError,struct.error):
             result=dict(error="unavailable",unix="unavailable")
-        # A process can exit or a PID can be reused during a walk.
-        monitor.update(dict(mode=OS_NAME,scan=result,skipped=0,events=[]),sampler.rows)
-        done.wait(max(4,16-(time.monotonic()-began)))
+            owners=()
+        if done.is_set():return
+        # Validate against a fresh sample after a paced walk.
+        monitor.update(dict(mode=OS_NAME,scan=result,skipped=0,events=[]),owners)
+        done.wait(6 if not span else max(4,16-(time.monotonic()-began)))
+        span=10
 
 
 def bind_api(lib,name,ret,*args):
@@ -1521,6 +1607,9 @@ def read_desktop(history,sampler,done):
 
 
 
+CHANNELS=("pipe","inherited","pipe_to","inherited_to","unix","unix_shared","section")
+
+
 class Adaptive:
     def __init__(self):
         self.lock=threading.Lock()
@@ -1552,6 +1641,8 @@ class Adaptive:
                 else:
                     self.unresolved+=n
             if "scan" in msg:
+                # Distinguish sweeps even on a coarse clock.
+                now=max(now,math.nextafter(self.scan_at,math.inf))
                 scan=msg["scan"]
                 self.unix_state=scan.get("unix","unavailable")
                 self.error=scan.get("error")
@@ -1563,18 +1654,21 @@ class Adaptive:
                     if p not in owners:
                         continue
                     key=owners[p][0]
-                    if birth and key.split(".",1)[1].isdigit() and key!=f"{p}.{birth}":
+                    if birth and key!=f"{p}.{birth}":
                         continue
                     self.access[key]=code
                     if birth:
                         valid[p]=owners[p]
                 grouped=defaultdict(set)
+                directions=scan.get("directions",())
                 for kind,p,q in scan.get("links",[]):
                     if p not in valid:
                         continue
                     if kind=="section":
                         grouped[q].add(valid[p])
                     elif q in valid:
+                        if (kind,q,p) in directions:p,q=q,p
+                        if (kind,p,q) in directions:kind+="_to"
                         batch.append((now,kind,valid[p],valid[q],1,0))
                 for alias,members in grouped.items():
                     if len(members)>1:
@@ -1609,7 +1703,7 @@ class Adaptive:
                 if end<now-(45 if seconds in (5,10) else seconds):
                     break
                 if seconds in (5,10):
-                    if kind in ("pipe","inherited","section","unix"):
+                    if kind in CHANNELS:
                         if end!=self.scan_at or cover["objects"]!="sampled":
                             continue
                     elif end<now-seconds:
@@ -1617,7 +1711,7 @@ class Adaptive:
                 people[a[0]],people[b[0]]=a,b
                 key=(kind,a[0],b[0])
                 stat=groups.setdefault(key,[0,0,int(end==self.scan_at and cover["objects"]=="sampled"
-                                            and kind in ("pipe","inherited","section","unix")),int(now-end)])
+                                            and kind in CHANNELS),int(now-end)])
                 stat[0]+=n
                 stat[1]+=size
             limited=bool(self.trimmed and self.trimmed>=now-seconds)
@@ -1920,9 +2014,9 @@ body[data-view=tree] #count{display:none}
 #appRail:not([hidden]) + #appDirectory + #notice{top:calc(var(--above) + 49px)}
 @media(max-width:600px){#appList button{font-size:11px}#appList span{font-size:10px}#appNav{width:94px}#appNav #allApps{font-size:11px;padding:0 2px}}
 
-#pastMode{font:inherit;color:var(--green);white-space:nowrap;text-decoration:underline;text-underline-offset:3px}
-@media(max-width:1120px){#pastMode{margin-left:12px}}
-@media(max-width:600px){#pastMode{order:4;margin:0 0 4px;font-size:11px}}
+#pastMode,#memoryMode{font:inherit;color:var(--green);white-space:nowrap;text-decoration:underline;text-underline-offset:3px}
+@media(max-width:1120px){#pastMode,#memoryMode{margin-left:12px}}
+@media(max-width:600px){#pastMode,#memoryMode{order:4;margin:0 0 4px;font-size:11px}}
 </style></head>
 <body><main>
 <canvas id="map" aria-label="Live process graph. Drag to pan and scroll to zoom. Search by name or PID and use Enter to inspect matches."></canvas>
@@ -1941,6 +2035,7 @@ body[data-view=tree] #count{display:none}
 <button role="tab" data-view-id="all" aria-selected="false">All</button>
 </div>
 <div id="layers" role="group" aria-label="Visible layers"></div>
+<button id="memoryMode" hidden aria-expanded="false">Expand memory</button>
 <button id="pastMode" hidden aria-expanded="false">Expand past</button>
 <label id="strength" title="Attraction between processes with observed connections or traffic. Zero restores the family layout.">Clustering <input id="cluster" type="range" min="0" max="100" value="60" step="5" aria-label="Communication clustering"><output id="amount" for="cluster">60%</output></label>
 </div>
@@ -1967,7 +2062,7 @@ body[data-view=tree] #count{display:none}
 <p>Input is estimated from fresh session input while a window stays in front. Pointer movement can count. Brief switches may be missed.</p>
 <p id="totals"  hidden></p><p id="loss"></p>
 <p id="hint">For broader access on Windows, restart from a normal terminal with <b>--admin</b>. Only the collector requests elevation.</p>
-<p id="objectNote">Object scans cover the current Windows session. Busy pipes, protected processes and short-lived objects can be missed. Select a process in the tree for its scan status.</p>
+<p id="objectNote">Handle snapshots are staggered within each scan of the current Windows session. Busy pipes, protected processes and short-lived objects can be missed. Select a process in the tree for its scan status.</p>
 <p id="flowNote">Listening means the event trace opened. Only matched send and receive events with visible local owners appear.</p>
 </section>
 <section id="guide"  hidden>
@@ -1978,7 +2073,7 @@ body[data-view=tree] #count{display:none}
 <p><b>One dot per process.</b> Area above a small minimum scales with resident memory. Hollow circles mean unknown memory. The ring reflects CPU use, with 100% equal to one busy core.</p>
 <p><b>Toggle layers</b> along the top. Green branches trace the largest families. Gray lines connect parents and a sample of siblings. Process colors identify families. The color of a curved line identifies its channel.</p>
 <p><b>Arrows</b> show direction. Width grows with matched events on Windows or incoming bytes on paired local sockets elsewhere. Click a curve to inspect its evidence and byte totals where available. Timing and matching are estimates. Select a process for its connections and parent.</p>
-<p>Plain curves mark observed sockets or pipe endpoints. Dashes indicate inferred pipe holders. A gold diamond joins holders of a shared memory object. Shared handles alone cannot establish traffic.</p>
+<p>Plain curves mark observed sockets or pipe endpoints. Dashes indicate inferred holders. Pipe read and write roles in the inspector describe access, not measured traffic. Gold diamonds mark shared memory. Hollow diamonds group objects with identical or nested sets of holders. Use Expand memory to separate them. Shared handles alone cannot establish traffic.</p>
 <p><b>Live</b> shows the latest socket and handle snapshots plus five seconds of transfers (ten at the 10s refresh setting). Longer windows include earlier links and dashed circles for processes no longer visible. The tree always represents the current sample. Faint plain lines are past observations. Dense traffic uses fine lines. Hover or select a link to see its direction and volume. With more than 40 past processes, repeated names are grouped by default. Choose Expand past to inspect individual PIDs. Live processes and foreground input recipients stay separate.</p>
 <p><b>Clustering</b> pulls active peers closer according to observed traffic, with a weaker pull from open TCP and confirmed pipe endpoints. All channels influence it even when hidden. Set it to zero to restore the family layout.</p>
 <p>History stays in memory up to 30 minutes. Pause freezes the display while collection continues. See Coverage for permission limits. Split, merged, missing and repeated events can affect the results.</p>
@@ -2027,7 +2122,8 @@ function measure(n){
 }
 const platform='__HOST_OS__',sampled=platform!=='Windows';
 const palette={family:['Families','#30755e'],parent:['Parents','#515a64'],siblings:['Siblings','#acb5bc'],tcp:['TCP','#305fae'],pipe:['Pipes','#844ca2'],section:['Shared memory','#b88722'],udp:['UDP','#137e84'],alpc:['ALPC','#c85440'],windows:['App windows','#30755e'],used:['Foreground input','#30755e']};
-const layerOf=k=>k==='inherited'?'pipe':k==='tcpio'?'tcp':k;
+const inferred=k=>k==='inherited'||k==='inherited_to'||k==='unix_shared';
+const layerOf=k=>k==='unix_shared'?'unix':k==='inherited'||k.endsWith('_to')?'pipe':k==='tcpio'?'tcp':k;
 const modes={
  tree:['family','parent','siblings'],
  channels:['windows','tcp','pipe','section'],
@@ -2269,7 +2365,7 @@ function viewStatus(){
 let cover={},windowSec=5,packet=null,links=[],allLinks=[],extras=[],springPairs=[],lastPositions=new Map(),ipcError=false;
 const space=new Map(),switches=new Map();
 const events=['tcpio','udp','alpc'];
-const types={unix:'Unix socket',tcp:'TCP',tcpio:'TCP',pipe:'Pipe',inherited:'Inferred pipe',section:sampled?'Shared memory':'Named section',udp:'UDP',alpc:'ALPC'};
+const types={unix:'Unix socket',tcp:'TCP',tcpio:'TCP',pipe:'Pipe',inherited:'Inferred pipe',pipe_to:'Pipe (writer to reader)',inherited_to:'Inferred pipe (writer to reader)',unix_shared:'Inferred Unix socket',section:sampled?'Shared memory':'Named section',udp:'UDP',alpc:'ALPC'};
 const timeLabel=s=>s<60?Math.round(s*10)/10+'s':Math.floor(s/60)+'m '+Math.floor(s%60)+'s';
 const connections=n=>n+' connection'+(n===1?'':'s');
 const pointName=n=>pretty(n)+(n.members?' ×'+n.members.length:n.pid?' · '+n.pid:'');
@@ -2321,7 +2417,7 @@ function springField(){
  const field=new Map();
  for(const n of active)n.mass=0;
  for(const e of allLinks){
-   if(e.a.past||e.b.past||e.kind==='section'||e.kind==='inherited')continue;
+   if(e.a.past||e.b.past||e.kind==='section'||inferred(e.kind))continue;
    const a=e.a.key<e.b.key?e.a:e.b,b=a===e.a?e.b:e.a;
    const id=e.pair;
    let f=field.get(id);
@@ -2366,21 +2462,46 @@ let placementChanged=true,priorForces=new Map(),fullSolve=true;
 function updatePlacement(){
  // Only meaningful changes to the forces require solving the layout again.
  const forces=new Map();
- let change=placementChanged;
+ let change=false;
  for(const f of springPairs){
    const key=f.id;
    const band=Math.round(f.weight*6);
-   if(priorForces.get(key)!==band)change=true;
-   forces.set(key,band);
+   if(priorForces.get(key)?.band!==band&&f.a.x!=null&&f.b.x!=null)change=true;
+   forces.set(key,{band,a:f.a,b:f.b});
  }
  // Reuse the last settled positions for incremental updates. New layouts
  // and large topology changes still get a full solve.
- if(change||forces.size!==priorForces.size){
+ const modest=!fullSolve&&additions.length<=Math.max(8,active.length*.025);
+ // Links that disappear with a process do not move its surviving neighbors.
+ if(!change)for(const [id,f] of priorForces){
+   if(!forces.has(id)&&!f.a.dead&&!f.b.dead){change=true;break}
+ }
+ if(modest&&additions.length)seedChildren();
+ if(change||fullSolve||(!modest&&placementChanged)){
    if(fullSolve||Math.abs(forces.size-priorForces.size)>Math.max(20,forces.size*.25))pull(10);
    else pull(3,4);
  }
- priorForces=forces;placementChanged=false;
- packProcesses();
+ priorForces=forces;placementChanged=false;fullSolve=false;
+ packProcesses(modest&&!targetsChanged);
+ additions=[];
+}
+// Root new subtrees at the prior displayed position of a surviving
+// parent. Visit parents first even if the process list came in reverse.
+let additions=[];
+function seedChildren(){
+ const fresh=new Set(additions);
+ const queue=additions.filter(n=>!fresh.has(n.parent));
+ for(let i=0;i<queue.length;i++){
+   const n=queue[i],p=n.parent;
+   if(p){
+     const x=fresh.has(p)?p.tx:p.x,y=fresh.has(p)?p.ty:p.y;
+     const angle=6.283*n.seed,d=n.rad+p.rad+9;
+     n.homeX=n.tx=clamp(x+d*Math.cos(angle)/rx,-.98,.98);
+     n.homeY=n.ty=clamp(y+d*Math.sin(angle)/ry,-.98,.98);
+   }
+   for(const child of n.kids)if(fresh.has(child))queue.push(child);
+ }
+ if(queue.length===additions.length)additions=queue;
 }
 function graph(data){
  packet=data;coverage(data.coverage);
@@ -2471,6 +2592,7 @@ function groupPast(edges){
    if(prev){
      prev.count+=e.count;prev.seconds+=e.seconds;prev.open+=e.open;
      prev.ago=Math.min(prev.ago,e.ago);prev.pairs++;
+     if(e.sections)prev.sections+=e.sections;
    }else{
      const edge={...e,key,a,b,pairs:1,bend:.16};
      combined.set(key,edge);out.push(edge);
@@ -2478,11 +2600,89 @@ function groupPast(edges){
  }
  return out;
 }
+// Keep raw objects and their scan counts intact. A grouped diamond holds
+// one spoke per process with its own object count, never all-to-all links.
+let expandedMemory=false;
+const memoryButton=$('memoryMode');
+memoryButton.onclick=()=>{expandedMemory=!expandedMemory;hover(null);filterLayers()};
+function groupMemory(edges){
+ const objects=new Map();
+ for(const e of edges)if(e.kind==='section'&&e.b.resource){
+   let list=objects.get(e.b);
+   if(!list)objects.set(e.b,list=[]);
+   list.push(e);
+ }
+ const groups=new Map();
+ for(const [node,list] of objects){
+   list.sort((a,b)=>a.a.key<b.a.key?-1:a.a.key>b.a.key?1:0);
+   const key=JSON.stringify(list.map(e=>[e.a.key,e.open]));
+   let group=groups.get(key);
+   if(!group){
+     group={owners:new Set(list.map(e=>e.a)),live:list.every(e=>e.open),parts:[]};
+     groups.set(key,group);
+   }
+   group.parts.push({node,list});
+ }
+ // A subset belonging to several larger groups stays independent. Never
+ // fold a historical subset into another object's present-day membership.
+ const roots=[],byOwner=new Map();
+ for(const g of [...groups.values()].sort((a,b)=>b.owners.size-a.owners.size)){
+   let parent=null;
+   if(g.live){
+     let candidates=null;
+     for(const n of g.owners){
+       const a=byOwner.get(n);
+       if(!a){candidates=null;break}
+       if(!candidates||a.length<candidates.length)candidates=a;
+     }
+     if(candidates&&candidates.length<=64)for(const other of candidates){
+       if(other.owners.size<=g.owners.size)continue;
+       let fits=true;
+       for(const n of g.owners)if(!other.owners.has(n)){fits=false;break}
+       if(!fits)continue;
+       if(parent){parent=null;break}
+       parent=other;
+     }
+   }
+   if(parent){
+     parent.nested=true;
+     for(const part of g.parts)parent.parts.push(part);
+   }else{
+     roots.push(g);
+     if(g.live)for(const n of g.owners){
+       if(!byOwner.has(n))byOwner.set(n,[]);
+       byOwner.get(n).push(g);
+     }
+   }
+ }
+ const saved=objects.size-roots.length;
+ memoryButton.hidden=!saved;
+ memoryButton.textContent=expandedMemory?'Group memory':'Expand memory';
+ memoryButton.setAttribute('aria-expanded',String(expandedMemory));
+ memoryButton.title=objects.size+' shared objects in '+roots.length+' groups';
+ if(!saved||expandedMemory)return edges;
+ const out=edges.filter(e=>e.kind!=='section'||!e.b.resource);
+ for(const g of roots){
+   if(g.parts.length===1){for(const e of g.parts[0].list)out.push(e);continue}
+   const first=g.parts[0].node;
+   const hub={...first,key:'bundle:'+first.key,name:'Shared memory ×'+g.parts.length,
+              sections:g.parts.length,holders:g.owners.size,nested:g.nested,links:[]};
+   space.set(hub.key,hub);
+   const spokes=new Map();
+   for(const {list} of g.parts)for(const e of list){
+     const prev=spokes.get(e.a);
+     if(prev){prev.sections++;prev.ago=Math.min(prev.ago,e.ago)}
+     else spokes.set(e.a,{...e,key:hub.key+'|'+e.a.key,b:hub,sections:1});
+   }
+   for(const e of spokes.values())out.push(e);
+ }
+ return out;
+}
 function filterLayers(){
- for(const [key,n] of space)if(n.members)space.delete(key);
+ for(const [key,n] of space)if(n.members||n.sections)space.delete(key);
  for(const n of [...active,...space.values()])n.links=[];
  const relevant=allLinks.filter(viewEdge);
- links=groupPast(relevant.filter(e=>visible.has(e.layer)));
+ links=groupPast(groupMemory(relevant.filter(e=>visible.has(e.layer))));
  const counts=new Map();
  for(const e of links){
    e.a.links.push(e);if(e.a!==e.b)e.b.links.push(e);
@@ -2559,13 +2759,13 @@ function packingGrid(){
    }
    return false;
  }
- return {reserve,place};
+ return {reserve,place,free};
 }
-function packProcesses(){
+function packProcesses(incremental=false){
  if(!active.length)return;
  const space=Math.sqrt(rx*ry/active.length);
  const gap=clamp(.39*space,.15,10);
- let changed=targetsChanged;
+ let changed=targetsChanged||additions.length>0;
  const order=[...active];
  for(const n of order){
    n.heat=n.target;
@@ -2576,6 +2776,28 @@ function packProcesses(){
  }
  if(!changed)return;
  order.sort((a,b)=>b.outer-a.outer||a.seed-b.seed);
+ // Reserve unchanged disks first. Only growing disks that collide and
+ // brand-new arrivals have to search the grid. Fall back if space runs out.
+ if(incremental){
+   const grid=packingGrid(),retry=[];
+   for(const n of order){
+     if(n.x==null)continue;
+     const x=n.x*rx,y=n.y*ry,r=n.outer+gap*.2;
+     if(grid.free(x,y,r))grid.reserve(x,y,r);
+     else retry.push(n);
+   }
+   let fits=true;
+   for(const n of retry.concat(additions)){
+     const p=n.x==null?n.parent:null;
+     const x=p?.x??n.x??n.tx,y=p?.y??n.y??n.ty;
+     if(!grid.place(n,x*rx,y*ry,n.outer+gap*.4)){fits=false;break}
+   }
+   if(fits){
+     for(const n of order)n.lastOuter=n.outer;
+     return;
+   }
+   targetsChanged=true;
+ }
  // Spend spare horizontal space on dense centres, with diminishing expansion
  // near the perimeter. Never vary a single process's memory scale to fit it.
  const gain=Math.min(1,active.length/320);
@@ -2630,7 +2852,7 @@ function positionExtras(){
      for(const e of n.links){x+=e.a.x;y+=e.a.y}
      x/=n.links.length;y/=n.links.length;
    }
-   n.rad=(n.resource?3.3:n.members?5:3.6)*size;
+   n.rad=(n.sections?4.8:n.resource?3.3:n.members?5:3.6)*size;
    for(let pass=0;pass<10;pass++){
      const r=n.rad*(n.resource?Math.SQRT2:1);
      if(grid.place(n,x*rx,y*ry,r+pad/(pass+1)))break;
@@ -2641,7 +2863,7 @@ function positionExtras(){
 
 function describe(n){
  if(n.a)return summary(n);
- if(n.resource)return n.links.length+' holders · common named memory section';
+ if(n.resource)return nodeInfo(n);
  const tag=appTag(n);
  if(n.members)return n.members.length+' past processes grouped by name · '+nodeInfo(n)+' · Expand past for individual PIDs';
  if(n.past)return 'No longer visible · '+(tag||nodeInfo(n));
@@ -2673,7 +2895,7 @@ function details(){
  }
  rows.forEach((e,i)=>{
    const b=peers.children[i];
-   b.lastChild.textContent=n.a?'Inspect':(e.flow?(e.a===n?'→ ':'← '):'')+types[e.kind]+(e.flow?' · '+(sampled?bytes(e.seconds):e.count.toLocaleString()):e.open?' · open':' · past');
+   b.lastChild.textContent=n.a?'Inspect':(e.kind.endsWith('_to')?(e.a===n?'Write end · ':'Read end · '):'')+(e.flow?(e.a===n?'→ ':'← '):'')+types[e.kind]+(e.sections&&!(e.pairs>1)?' · '+e.sections+'/'+e.b.sections:e.flow?' · '+(sampled?bytes(e.seconds):e.count.toLocaleString()):e.open?' · open':' · past');
    b.title=n.a?e.name:summary(e);
  });
 }
@@ -2705,9 +2927,9 @@ function drawLinks(focus,related,highlights=false){
    const col=palette[e.layer][1];
    e.path=[x,y,hx,hy,x+u,y+v,width];
    c.beginPath();c.moveTo(x,y);c.quadraticCurveTo(hx,hy,x+u,y+v);
-   if(e.kind==='inherited')c.setLineDash([4,4]);
+   if(inferred(e.kind))c.setLineDash([4,4]);
    stroke(col,width+(highlighted&&!hub?1:0),alpha);
-   if(e.kind==='inherited')c.setLineDash([]);
+   if(inferred(e.kind))c.setLineDash([]);
    if(loop&&highlighted){
      const mid=(y+hy)/2;
      c.beginPath();c.moveTo(x+offset+4,mid);c.lineTo(x+offset-3,mid-3);c.lineTo(x+offset-3,mid+3);
@@ -2727,7 +2949,9 @@ function drawExtras(focus,related){
    const x=sx(n),y=sy(n),r=radius(n);
    const opacity=focus&&!related.has(n)?.2:n.past&&!focus?.72:1;
    if(n.resource){
-     c.save();c.translate(x,y);c.rotate(Math.PI/4);c.globalAlpha=opacity;c.fillStyle='#c79a41';c.fillRect(-r,-r,2*r,2*r);c.restore();
+     c.save();c.translate(x,y);c.rotate(Math.PI/4);c.globalAlpha=opacity;c.fillStyle='#c79a41';c.fillRect(-r,-r,2*r,2*r);
+     if(n.sections&&r>2){c.fillStyle='white';c.fillRect(-r*.4,-r*.4,r*.8,r*.8)}
+     c.restore();
    }else{
      dot(x,y,r,n.members?'#e5eaf1':'white',opacity);c.setLineDash([3,2]);ring(x,y,r,'#5e6873',1.4,opacity);c.setLineDash([]);
    }
@@ -2755,9 +2979,11 @@ function edgeHit(x,y){
 }
 
 const bytes=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KiB':memory(n);
-const route=e=>pointName(e.a)+(events.includes(e.kind)?' → ':' ↔ ')+pointName(e.b);
+const route=e=>pointName(e.a)+(e.kind.endsWith('_to')?' ⇢ ':events.includes(e.kind)?' → ':' ↔ ')+pointName(e.b);
 function summary(e){
  const age='last seen '+timeLabel(e.ago)+' ago'+(e.pairs?' · '+e.pairs+' process pair'+(e.pairs===1?'':'s'):'');
+ if(e.sections&&e.pairs>1)return e.pairs+' past holders · '+e.b.sections+' grouped memory objects';
+ if(e.sections)return e.sections+' of '+e.b.sections+' memory objects · '+(e.open?'present at last scan':age);
  const counts=e.count.toLocaleString();
  if(e.kind==='tcp')return 'TCP · '+connections(e.count)+' · '+timeLabel(e.seconds)+' socket time · '+(e.open&&cover.tcp==='live'?e.open+' open':age);
  if(sampled&&events.includes(e.kind))return types[e.kind]+' · '+bytes(e.seconds)+' received · '+counts+' active interval'+(e.count===1?'':'s')+' · '+age;
@@ -2765,7 +2991,7 @@ function summary(e){
  return types[e.kind]+' · '+counts+' scan'+(e.count===1?'':'s')+' · '+(e.open?'present at last scan':age);
 }
 function nodeInfo(n){
- if(n.resource)return n.links.length+' holders in window · shared use possible';
+ if(n.resource)return (n.sections?n.sections+' objects · ':'')+(n.holders||n.links.length)+' holders in window'+(n.nested?' · includes smaller groups':'')+' · shared use possible';
  const peers=new Set(n.links.map(e=>e.a===n?e.b:e.a));
  return peers.size+' neighbor'+(peers.size===1?'':'s')+' · '+[...new Set(n.links.map(e=>types[e.kind]))].join(', ');
 }
@@ -2795,7 +3021,7 @@ function coverage(d){
    $('localLabel').textContent='Unix sockets';
    $('alpcState').textContent=d.active?d.unix||'starting':'offline';
    $('loss').hidden=$('hint').hidden=$('totals').hidden=true;
-   $('objectNote').textContent=platform==='Linux'?'Current-user pipes, shared memory mappings and paired Unix sockets. X11 window ownership depends on application hints. Sway and Hyprland can report windows. XWayland shows a subset. Native Wayland input attribution is unavailable.':'Only accessible pipe peers, paired Unix sockets and open named POSIX shared memory handles appear. Quartz lists on-screen windows. Foreground activity is estimated at the application level.';
+   $('objectNote').textContent=platform==='Linux'?'Current-user pipes, staggered memory maps and paired Unix sockets. X11 window ownership depends on application hints. Sway and Hyprland can report windows. XWayland shows a subset. Native Wayland input attribution is unavailable.':'Staggered scans cover accessible pipe peers, paired Unix sockets and open named POSIX shared memory handles. Quartz lists on-screen windows. Foreground activity is estimated at the application level.';
    $('flowNote').textContent='Arrows show receive-counter changes across successive samples with both local endpoints visible. Short transfers can be missed. '+(platform==='Linux'?'Linux uses TCP_INFO. UDP byte totals are unavailable.':'nettop can report TCP and connected UDP. Unpaired datagrams are omitted.');
    $('cov').title='Inspect sources and sampling limits';
    return;
@@ -2850,8 +3076,7 @@ function layout(){
  const bySize=[...active].sort((a,b)=>b.rad-a.rad);
  bySize.forEach((n,i)=>{
    const idx=n.g.idx;
-   if(n.homeX==null||idx!==n.idx){
-     n.idx=idx;
+   if(n.homeX==null||(idx!==n.idx&&fullSolve)){
      const angle=n.seed*2*Math.PI;
      const sizeOrder=(i+.5)/active.length;
      const d=Math.sqrt(.72*sizeOrder+.28*hash(n.key+'#dist'));
@@ -2865,6 +3090,7 @@ function layout(){
      n.homeX=x/edge;n.homeY=y/edge;
      n.tx=n.homeX;n.ty=n.homeY;
    }
+   n.idx=idx;
  });
  ties=[];
  for(const n of active){
@@ -2930,12 +3156,12 @@ function settle(steps,springs=false){
 }
 function apply(rows){
  const byPID=new Map(),prev=active;
- active=[];let changed=false;
+ active=[];additions=[];let changed=false;
  for(const [key,pid,ppid,name,load,mem] of rows){
    let n=nodes.get(key);
    if(!n){
      n={key,pid,seed:hash(key),heat:0};
-     nodes.set(key,n);changed=true;
+     nodes.set(key,n);additions.push(n);changed=true;
    }
    if(ppid!==n.ppid||n.name!==name)changed=true;
    const r=Math.sqrt((mem||0)/67108864);
@@ -2957,7 +3183,7 @@ function apply(rows){
    if(Math.abs(r-(n.lastRad||0))>1.4)needsSpace=true;
    n.rad=r;
  }
- fullSolve=!started||Math.abs(prev.length-active.length)>Math.max(25,active.length*.2);
+ fullSolve=!started||Math.max(additions.length,prev.length-active.length)>Math.max(25,active.length*.2);
  placementChanged=changed||needsSpace;
  if(changed)layout();
  if(changed||needsSpace)for(const n of active)n.lastRad=n.rad;
