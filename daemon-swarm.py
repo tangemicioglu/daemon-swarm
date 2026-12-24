@@ -21,7 +21,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Daemon Swarm 1.14 | A local, read-only, live process map.
+"""Daemon Swarm 1.15 | A local, read-only, live process map.
 
 Run with Python 3.9+ on Windows, Linux or macOS. No packages required.
     Windows: py daemon-swarm.py
@@ -46,7 +46,8 @@ established connections between two different local processes are paired.
 Sampling can miss short connections. No payloads are read.
 Linux uses procfs and local socket diagnostics, plus X11/XScreenSaver
 where available. Wayland support depends on the compositor. macOS uses
-libproc, lsof, nettop, Quartz and AppKit. No pip install or sudo required.
+libproc, sysctl, Quartz and AppKit. If socket counters are restricted,
+one streaming nettop process can supply them. No pip install or sudo required.
 Use --check on Linux or macOS to test local channels, TCP and the desktop.
 On Linux and macOS, traffic arrows use receive-counter changes between
 samples. Both endpoints must be identifiable and local.
@@ -159,29 +160,58 @@ def linux_reader():
                 continue  # already exited or hidden
 
 
-def mac_row(line):
-    pid, parent, rss, duration, _, month, day, clock, year, name = line.split(None, 9)
-    days, _, rest = duration.rpartition("-")
-    secs = int(days or 0) * 86400 + sum(float(s) * 60**i for i, s in
-                                        enumerate(reversed(rest.split(":"))))
-    mn = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split().index(month) + 1
-    start = int(year + f"{mn:02d}{int(day):02d}" + clock.replace(":", ""))
-    return int(pid), int(parent), os.path.basename(name), start, secs, int(rss) * 1024
+def mac_sysctl(name,limit=32*1024*1024):
+    # sysctl tables can grow between sizing and reading. Never parse a
+    # truncated snapshot or allocate an unbounded buffer.
+    call=mac_api()[3]
+    size=C.c_size_t()
+    for _ in range(2):
+        if call(name,None,C.byref(size),None,0) or not 0<size.value<=limit:
+            raise OSError("No macOS system data")
+        buf=C.create_string_buffer(size.value)
+        if not call(name,buf,C.byref(size),None,0) and 0<size.value<=len(buf):
+            return buf[:size.value]
+    raise OSError("Incomplete macOS system data")
+
+
+def mac_process(pid,info,buf,hz):
+    # LP64 proc_taskallinfo starts with a 136-byte proc_bsdinfo.
+    # Protected processes can still expose basic identity without task data.
+    n=info(pid,2,0,buf,232)
+    if n!=232:
+        n=info(pid,3,0,buf,136)
+        if n!=136:
+            if info(pid,13,0,buf,64)!=64:return None
+            found,parent=struct.unpack_from("=II",buf)
+            if found!=pid:return None
+            return pid,parent,os.fsdecode(buf[16:32].split(b"\0",1)[0]),None,None,None
+    found,parent=struct.unpack_from("=II",buf,12)
+    if found!=pid:return None
+    name=buf[64:96].split(b"\0",1)[0] or buf[48:64].split(b"\0",1)[0]
+    secs,usecs=struct.unpack_from("=QQ",buf,120)
+    rss=cpu=None
+    if n==232:
+        rss,user,system=struct.unpack_from("=QQQ",buf,144)
+        if hz:cpu=(user+system)/hz
+    return pid,parent,os.fsdecode(name),secs*1000000+usecs,cpu,rss
 
 
 def mac_reader():
-    with subprocess.Popen(["/bin/ps", "-axww", "-o", "pid=,ppid=,rss=,time=,lstart=,comm="],
-                          env=dict(os.environ, LC_ALL="C"), stdout=subprocess.PIPE,
-                          text=True, errors="replace") as ps:
-        for line in ps.stdout:
-            try:
-                row = mac_row(line)
-                if row[0] != ps.pid:
-                    yield row
-            except (IndexError, ValueError):
-                continue
-        if ps.wait():
-            raise RuntimeError("ps could not enumerate processes")
+    listing,info,_,_=mac_api()
+    hz=mac_frequency()
+    capacity=2048
+    while capacity<=131072:
+        ids=(C.c_int*capacity)()
+        used=listing(1,0,ids,C.sizeof(ids))
+        if used<=0 or used%4:raise OSError("Cannot enumerate macOS processes")
+        if used<C.sizeof(ids):break
+        capacity*=2
+    else:raise OSError("macOS process list too large")
+    buf=C.create_string_buffer(232)
+    for pid in ids[:used//4]:
+        if pid>0:
+            row=mac_process(pid,info,buf,hz)
+            if row:yield row
 
 
 def system_reader():
@@ -307,29 +337,48 @@ def linux_tcp(pids,with_inode=False):
             continue
 
 
-def lsof_rows(output):
-    pid = None
-    def endpoint(value):
-        ip, port = value.rsplit(":", 1)
-        ip = ip.strip("[]").split("%")[0]
-        return address(socket.inet_pton(socket.AF_INET6 if ":" in ip else socket.AF_INET, ip)), int(port)
-    for line in output.splitlines():
-        if line.startswith("p") and line[1:].isdigit():
-            pid = int(line[1:])
-        elif pid and line.startswith("n") and "->" in line:
-            try:
-                left, right = line[1:].split("->", 1)
-                yield endpoint(left), endpoint(right), pid
-            except (ValueError, OSError):
-                continue
+def mac_socket(buf):
+    # Darwin socket_fdinfo. Only process descriptors establish ownership.
+    # TCP must be established and UDP must have a concrete peer.
+    if len(buf)<344:return None
+    proto,family=struct.unpack_from("=ii",buf,180)
+    kind=struct.unpack_from("=i",buf,256)[0]
+    if family not in (2,30):return None
+    if proto==6 and kind==2:
+        if len(buf)<348 or struct.unpack_from("=i",buf,344)[0]!=4:return None
+        label="tcpio"
+    elif proto==17 and kind==1:label="udp"
+    else:return None
+    remote,local,generation=struct.unpack_from("=IIQ",buf,264)
+    if not 0<local<=65535 or not 0<remote<=65535:return None
+    version=buf[288]
+    if version not in (1,2):return None
+    width=4 if version==1 else 16
+    a=address(buf[328-width:328])
+    b=address(buf[312-width:312])
+    if not any(a) or not any(b):return None
+    return label,(a,socket.ntohs(local)),(b,socket.ntohs(remote)),generation
 
 
-def mac_tcp(_pids):
-    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpn"],
-                            capture_output=True, text=True, errors="replace", timeout=3)
-    if result.returncode and (result.returncode != 1 or result.stderr.strip()):
-        raise OSError("lsof unavailable")
-    return lsof_rows(result.stdout)
+def mac_sockets(owners):
+    _,fields,detail,_=mac_api()
+    listing=C.create_string_buffer(4096*8)
+    buf=C.create_string_buffer(2048)
+    seen=False
+    result=set()
+    for p in owners:
+        if p==os.getpid():continue
+        used=fields(p,1,0,listing,len(listing))
+        if used<=0 or used>len(listing) or used%8:continue
+        seen=True
+        for fd,typ in struct.iter_unpack("=iI",listing[:used]):
+            if typ!=2:continue
+            n=detail(p,fd,3,buf,len(buf))
+            if 344<=n<=len(buf):
+                row=mac_socket(buf[:min(n,348)])
+                if row:result.add((*row[:3],p,row[3]))
+    if not seen:raise OSError("No readable macOS descriptors")
+    return result
 
 
 def local_pairs(rows, owners, monitor):
@@ -412,7 +461,7 @@ class LocalHistory:
                         limited=self.lost is not None and self.lost>=cutoff)
 
     def collect(self, sampler, done):
-        reader = win_tcp if sys.platform=="win32" else mac_tcp if sys.platform=="darwin" else linux_tcp
+        reader = win_tcp if sys.platform=="win32" else linux_tcp
         while not done.is_set():
             began = time.monotonic()
             try:
@@ -932,10 +981,35 @@ import csv
 import stat
 import re
 import math
-import shutil
+import functools
 
 UNIX = sys.platform.startswith("linux") or sys.platform=="darwin"
 OS_NAME = "macOS" if sys.platform=="darwin" else "Linux" if UNIX else "Windows"
+
+
+@functools.lru_cache(maxsize=1)
+def mac_api():
+    if C.sizeof(C.c_void_p)!=8:raise OSError("Unsupported macOS ABI")
+    proc=C.CDLL("/usr/lib/libproc.dylib",use_errno=True)
+    libc=C.CDLL(None,use_errno=True)
+    I,P=C.c_int,C.c_void_p
+    return (bind_api(proc,"proc_listpids",I,C.c_uint32,C.c_uint32,P,I),
+            bind_api(proc,"proc_pidinfo",I,I,I,C.c_uint64,P,I),
+            bind_api(proc,"proc_pidfdinfo",I,I,I,I,P,I),
+            bind_api(libc,"sysctlbyname",I,C.c_char_p,P,C.POINTER(C.c_size_t),P,C.c_size_t))
+
+
+@functools.lru_cache(maxsize=1)
+def mac_frequency():
+    # Task CPU totals use host Mach ticks, even under Rosetta.
+    try:
+        raw=mac_sysctl(b"hw.tbfrequency",16)
+        if len(raw) in (4,8):return int.from_bytes(raw,sys.byteorder)
+    except OSError:pass
+    scale=(C.c_uint32*2)()
+    if not C.CDLL(None).mach_timebase_info(C.byref(scale)) and scale[0]:
+        return 1e9*scale[1]/scale[0]
+    return None
 
 
 def diag_messages(family):
@@ -1011,7 +1085,7 @@ def linux_flows(owners):
 def mac_endpoint(value):
     value=value.strip()
     # nettop commonly uses '.port' after an IPv6 address.
-    if value.count(":")>1 and value.rsplit(":",1)[1].count(".")==1:
+    if value.rfind(".")>value.rfind(":") and value.rsplit(".",1)[1].isdigit():
         host,port=value.rsplit(".",1)
     else:
         host,port=value.rsplit(":",1)
@@ -1021,17 +1095,45 @@ def mac_endpoint(value):
     return address(socket.inet_pton(socket.AF_INET6 if ":" in host else socket.AF_INET,host)),port
 
 
-def nettop_rows(output):
+def mac_rx(data):
+    # XNU pcblist_n: generation header, tagged records aligned to eight
+    # bytes, trailing generation header. Match libproc by protocol (table),
+    # PCB generation and both ports, never by last_pid or a queue length.
+    if len(data)<24 or struct.unpack_from("=I",data)[0]!=24:
+        raise ValueError("Unknown macOS socket table")
+    pos=24
+    key=None
+    counters={}
+    while pos+8<=len(data):
+        size,tag=struct.unpack_from("=II",data,pos)
+        if size==24 and pos+size==len(data):return counters
+        if size<8 or pos+size>len(data):break
+        if tag==16:  # XSO_INPCB, 4-byte packing
+            if size<48:break
+            remote,local=struct.unpack_from("!HH",data,pos+16)
+            generation=struct.unpack_from("=Q",data,pos+28)[0]
+            key=(generation,local,remote) if generation and local and remote else None
+        elif tag==8 and key:  # XSO_STATS, rxbytes per traffic class
+            if size<40 or (size-8)%32:break
+            total=sum(struct.unpack_from("=Q",data,at)[0] for at in range(pos+16,pos+size,32))
+            counters[key]=total if key not in counters else None
+            key=None
+        pos+=(size+7)&~7
+    raise ValueError("Incomplete macOS socket table")
+
+
+def nettop_rows(output,column):
     pid=None
-    column=None
     for row in csv.reader(output.splitlines()):
         if not row:continue
         row=[v.strip() for v in row]
         if "bytes_in" in row:
-            column=row.index("bytes_in")
+            column[0]=row.index("bytes_in")
+            column[1]=int(row[0].lower()=="time")
+            pid=None
             continue
-        if column is None:continue
-        label=row[0]
+        if column[0] is None or len(row)<=column[1]:continue
+        label=row[column[1]]
         if "<->" not in label:
             match=re.search(r"\.(\d+)$",label)
             pid=int(match.group(1)) if match else None
@@ -1041,19 +1143,90 @@ def nettop_rows(output):
             proto,ends=label.split(None,1)
             if proto not in ("tcp4","tcp6","udp4","udp6"):continue
             a,b=map(mac_endpoint,ends.split("<->",1))
-            if a[0] in (bytes(4),bytes(16)) or b[0] in (bytes(4),bytes(16)):continue
-            size=int(row[column])
-            if size>=0:yield ("tcpio" if proto.startswith("tcp") else "udp",a,b,pid,0,size)
-        except (ValueError,OSError,IndexError):
-            continue
-    if column is None:raise ValueError("nettop counter columns unavailable")
+            size=int(row[column[0]])
+            if size>=0:yield ("tcpio" if proto.startswith("tcp") else "udp",a,b,pid),size
+        except (ValueError,OSError,IndexError):continue
 
 
-def mac_flows():
-    output=subprocess.run(["/usr/bin/nettop","-n","-x","-L","1","-J","bytes_in,bytes_out"],
-                          stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,
-                          errors="replace",env=dict(os.environ,LC_ALL="C"),timeout=3,check=True)
-    return list(nettop_rows(output.stdout))
+class MacNetwork:
+    """One optional counter stream per session. Never respawn on a timer."""
+    def __init__(self):
+        self.child=None
+        self.attempted=False
+        self.column=[None,0]
+        self.tail=b""
+        self.source="sysctl"
+
+    def stream(self,timeout):
+        import select
+        if not self.attempted:
+            self.attempted=True
+            self.child=subprocess.Popen(
+                ["/usr/bin/nettop","-n","-x","-L","0","-s","2","-J","bytes_in,bytes_out"],
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                env=dict(os.environ,LC_ALL="C"),bufsize=0)
+        if not self.child or self.child.poll() is not None:return {}
+        fd=self.child.stdout.fileno()
+        data=bytearray(self.tail)
+        deadline=time.monotonic()+timeout
+        while True:
+            delay=deadline-time.monotonic()
+            if delay<=0 or not select.select([fd],[],[],min(delay,.08) if b"\n" in data else delay)[0]:break
+            block=os.read(fd,65536)
+            if not block:break
+            data.extend(block)
+            if len(data)>8*1024*1024:
+                self.close()
+                return {}
+        lines,_,self.tail=bytes(data).rpartition(b"\n")
+        return dict(nettop_rows(lines.decode("utf8","replace"),self.column))
+
+    def close(self):
+        child,self.child=self.child,None
+        if child:
+            child.stdout.close()
+            if child.poll() is None:
+                child.terminate()
+                try:child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+    def sample(self,owners,timeout=.4):
+        try:sockets=mac_sockets(owners)
+        except (OSError,AttributeError,struct.error):
+            return None,[],"unavailable"
+        table=[(a,b,p) for k,a,b,p,_ in sockets if k=="tcpio"]
+        endpoints={(k,a,b) for k,a,b,_,_ in sockets}
+        local=[s for s in sockets if (s[0],s[2],s[1]) in endpoints]
+        # Only request counters for protocols with possible local pairs.
+        native={}
+        for kind in {s[0] for s in local}:
+            name=b"net.inet.tcp.pcblist_n" if kind=="tcpio" else b"net.inet.udp.pcblist_n"
+            try:native[kind]=mac_rx(mac_sysctl(name))
+            except (OSError,ValueError,struct.error):native[kind]={}
+        samples=[]
+        missing=[]
+        for k,a,b,p,g in local:
+            amount=native[k].get((g,a[1],b[1]))
+            if amount is None:missing.append((k,a,b,p,g))
+            else:samples.append((k,a,b,p,(g,"native"),amount))
+        # Some macOS versions expose only our own socket counters. Require
+        # the stream to agree with libproc's PID and both endpoints.
+        streamed={}
+        if missing or self.child:
+            try:streamed=self.stream(timeout if missing else .1)
+            except (OSError,ValueError,csv.Error,subprocess.SubprocessError):pass
+        matched=0
+        for k,a,b,p,g in missing:
+            value=streamed.get((k,a,b,p))
+            if value is not None:
+                samples.append((k,a,b,p,(g,"stream"),value))
+                matched+=1
+        self.source=("sysctl + nettop" if len(samples)>matched else "nettop") if matched else "sysctl"
+        if missing and not matched:self.source="restricted counters"
+        mode="sampling" if len(samples)==len(local) else "partial" if samples else "unavailable"
+        return table,samples,mode
 
 
 class FlowDeltas:
@@ -1088,8 +1261,15 @@ class FlowDeltas:
 
 
 def unix_network(sampler,history,monitor,done):
+    mac=MacNetwork() if sys.platform=="darwin" else None
+    try:
+        network_loop(sampler,history,monitor,done,mac)
+    finally:
+        if mac:mac.close()
+
+
+def network_loop(sampler,history,monitor,done,mac):
     flow=FlowDeltas()
-    mac=sys.platform=="darwin"
     while not done.is_set():
         began=time.monotonic()
         mode="unavailable"
@@ -1097,24 +1277,14 @@ def unix_network(sampler,history,monitor,done):
         try:
             rows=sampler.sample(parsed=True)
             owners={p:(key,p,name) for key,p,_,name,_,_ in rows}
-            if mac:
-                try:
-                    table=list(mac_tcp(owners))
-                except (OSError,subprocess.SubprocessError):
-                    table=None
-                try:
-                    samples=mac_flows()
-                    mode="sampling"
-                except (OSError,ValueError,csv.Error,subprocess.SubprocessError):
-                    pass
-            else:
-                table,samples,mode=linux_flows(owners)
+            if mac:table,samples,mode=mac.sample(owners)
+            else:table,samples,mode=linux_flows(owners)
             if table is not None:
                 history.update(time.monotonic(),local_pairs(table,owners,os.getpid()))
             else:
                 with history.lock:history.error=True
             delta=flow.update(samples,owners,time.monotonic())
-            monitor.update(dict(mode=OS_NAME,traces={"network":[mode,0]},events=delta,
+            monitor.update(dict(mode=OS_NAME,traces={"network":[mode,0,mac.source if mac else "TCP_INFO"]},events=delta,
                                 skipped=0),rows)
         except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,struct.error,AttributeError):
             with history.lock:history.error=True
@@ -1299,19 +1469,15 @@ def mac_resource(bag,pid,flavor,buf):
 
 
 def mac_resources(rows,salt,span=0,wait=time.sleep):
-    if C.sizeof(C.c_void_p)!=8:raise OSError("Unsupported ABI")
-    lib=C.CDLL("/usr/lib/libproc.dylib",use_errno=True)
-    fields,detail=lib.proc_pidinfo,lib.proc_pidfdinfo
-    I,P=C.c_int,C.c_void_p
-    fields.argtypes=[I,I,C.c_uint64,P,I]
-    detail.argtypes=[I,I,I,P,I]
-    fields.restype=detail.restype=I
+    _,fields,detail,_=mac_api()
     bag=Resources(salt)
     listing=C.create_string_buffer(4096*8)
     buf=C.create_string_buffer(2048)
     for key,p,*_ in paced(rows,span,wait):
         if not p or p==os.getpid():continue
-        birth=int(key.split(".",1)[1])
+        stamp=key.partition(".")[2]
+        if not stamp.isdigit():continue
+        birth=int(stamp)
         used=fields(p,1,0,listing,len(listing))
         if used<=0 or used>len(listing) or used%8:
             bag.status[p]=[birth,5]
@@ -1492,18 +1658,52 @@ class XDesktop:
 
 
 class WaylandDesktop:
-    def __init__(self,source,command):
-        self.source,self.command=source,command
+    """Read one compositor snapshot directly. Never issue a mutating command."""
+    def __init__(self,source,path):
+        self.source,self.path=source,path
+
+    def snapshot(self):
+        limit=16*1024*1024
+        deadline=time.monotonic()+2
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as link:
+            link.settimeout(2)
+            link.connect(self.path)
+            def receive(size,exact):
+                data=bytearray()
+                while len(data)<size:
+                    left=deadline-time.monotonic()
+                    if left<=0:raise TimeoutError("Window list timeout")
+                    link.settimeout(left)
+                    part=link.recv(min(65536,size-len(data)))
+                    if not part:
+                        if exact:raise OSError("Short compositor reply")
+                        break
+                    data.extend(part)
+                if len(data)>limit:raise ValueError("Window list too large")
+                return data
+            if self.source=="Sway":
+                header=struct.Struct("=6sII")
+                link.sendall(header.pack(b"i3-ipc",0,4))  # GET_TREE
+                magic,size,kind=header.unpack(receive(header.size,True))
+                if magic!=b"i3-ipc" or kind!=4 or not 0<size<=limit:
+                    raise ValueError("Unexpected Sway reply")
+                raw=receive(size,True)
+            else:
+                link.sendall(b"j/clients")
+                raw=receive(limit+1,False)
+        data=json.loads(raw)
+        if not isinstance(data,dict if self.source=="Sway" else list):
+            raise ValueError("Unexpected window list")
+        return data
 
     def windows(self):
-        output=subprocess.run(self.command,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                              timeout=2,check=True)
-        data=json.loads(output.stdout)
+        data=self.snapshot()
         counts=Counter()
         if self.source=="Sway":
             todo=[data]
             while todo:
                 node=todo.pop()
+                if not isinstance(node,dict):continue
                 todo.extend(node.get("nodes",[]))
                 todo.extend(node.get("floating_nodes",[]))
                 p=node.get("pid")
@@ -1511,6 +1711,7 @@ class WaylandDesktop:
                     counts[p]+=1
         else:
             for window in data:
+                if not isinstance(window,dict):continue
                 p=window.get("pid")
                 if window.get("mapped",True) and isinstance(p,int) and p>0:
                     counts[p]+=1
@@ -1522,10 +1723,15 @@ class WaylandDesktop:
 
 def desktop_source():
     if sys.platform=="darwin":return QuartzDesktop()
-    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
-        return WaylandDesktop("Sway",["swaymsg","-r","-t","get_tree"])
-    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
-        return WaylandDesktop("Hyprland",["hyprctl","-j","clients"])
+    sway=os.environ.get("SWAYSOCK")
+    if sway:return WaylandDesktop("Sway",sway)
+    signature=os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if signature and "/" not in signature and signature not in (".",".."):
+        runtime=os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        path=os.path.join(runtime,"hypr",signature,".socket.sock")
+        legacy=os.path.join("/tmp/hypr",signature,".socket.sock")
+        if not os.path.exists(path) and os.path.exists(legacy):path=legacy
+        return WaylandDesktop("Hyprland",path)
     return XDesktop()
 
 
@@ -1540,7 +1746,7 @@ def desktop_child():
         if time.monotonic()>=due:
             try:
                 message["windows"]=list(api.windows().items())
-            except (OSError,ValueError,AttributeError,subprocess.SubprocessError):
+            except (OSError,ValueError,TypeError,RecursionError,AttributeError):
                 message["windows"]=None
             due=time.monotonic()+3
         try:
@@ -3017,12 +3223,13 @@ function coverage(d){
  $('sockets').textContent=d.tcp;
  if(sampled){
    $('networkLabel').textContent=platform==='Linux'?'TCP byte counters':'TCP & UDP counters';
-   $('networkState').textContent=d.active?d.traces?.network?.[0]||'starting':'offline';
+   const [state,_,source]=d.traces?.network||[];
+   $('networkState').textContent=d.active?[state||'starting',source].filter(Boolean).join(' · '):'offline';
    $('localLabel').textContent='Unix sockets';
    $('alpcState').textContent=d.active?d.unix||'starting':'offline';
    $('loss').hidden=$('hint').hidden=$('totals').hidden=true;
    $('objectNote').textContent=platform==='Linux'?'Current-user pipes, staggered memory maps and paired Unix sockets. X11 window ownership depends on application hints. Sway and Hyprland can report windows. XWayland shows a subset. Native Wayland input attribution is unavailable.':'Staggered scans cover accessible pipe peers, paired Unix sockets and open named POSIX shared memory handles. Quartz lists on-screen windows. Foreground activity is estimated at the application level.';
-   $('flowNote').textContent='Arrows show receive-counter changes across successive samples with both local endpoints visible. Short transfers can be missed. '+(platform==='Linux'?'Linux uses TCP_INFO. UDP byte totals are unavailable.':'nettop can report TCP and connected UDP. Unpaired datagrams are omitted.');
+   $('flowNote').textContent='Arrows show receive-counter changes across successive samples with both local endpoints visible. Short transfers can be missed. '+(platform==='Linux'?'Linux uses TCP_INFO. UDP byte totals are unavailable.':'macOS uses native socket counters for TCP and connected UDP. A single nettop stream can supplement restricted counters. Unpaired datagrams are omitted.');
    $('cov').title='Inspect sources and sampling limits';
    return;
  }
@@ -3678,17 +3885,16 @@ if sys.stdin.readline().strip()=='transfer':
         if not reply:raise OSError("test process exited")
         return reply.strip()
 
+    mac=MacNetwork() if sys.platform=="darwin" else None
     def inspect(owners):
-        if sys.platform=="darwin":
-            try:table=list(mac_tcp(owners))
-            except (OSError,subprocess.SubprocessError):table=[]
-            try:flows=mac_flows()
-            except (OSError,ValueError,subprocess.SubprocessError,csv.Error):flows=[]
-        else:
-            table,flows,_=linux_flows(owners)
+        if mac:
+            table,flows,_=mac.sample(owners,timeout=3)
+            return table or [],flows
+        table,flows,_=linux_flows(owners)
         return table,flows
 
     with ExitStack() as stack:
+        if mac:stack.callback(mac.close)
         r,w=os.pipe()
         stack.callback(os.close,r)
         stack.callback(os.close,w)
@@ -3855,7 +4061,8 @@ def serve():
         server.timeout = 1
         threading.Thread(target=desktop.collect,args=(sampler,done),daemon=True).start()
         if UNIX:
-            threading.Thread(target=unix_network,args=(sampler,history,monitor,done),daemon=True).start()
+            network_thread=threading.Thread(target=unix_network,args=(sampler,history,monitor,done),daemon=True)
+            network_thread.start()
             threading.Thread(target=unix_objects,args=(sampler,monitor,done),daemon=True).start()
         else:
             threading.Thread(target=history.collect,args=(sampler,done),daemon=True).start()
@@ -3874,6 +4081,7 @@ def serve():
             pass
         finally:
             done.set()
+            if sys.platform=="darwin":network_thread.join(2)
 
 
 if __name__ == "__main__":

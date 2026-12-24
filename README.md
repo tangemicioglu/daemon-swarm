@@ -60,8 +60,8 @@ New processes settle near their parent when space allows. Larger changes to the 
 Start with ordinary user permissions. Open **Coverage** to see which sources are working on your machine. Short-lived processes and transfers can be missed, and an open channel alone does not establish that data moved.
 
 - **Windows** uses a helper for pipes and shared sections. On 64-bit Windows, `py daemon-swarm.py --admin` requests elevation for the helper to enable additional event tracing, including ALPC. You can decline and keep the standard view.
-- **Linux** uses procfs and socket diagnostics. Window and input coverage depends on the desktop session and compositor.
-- **macOS** uses system facilities including libproc, lsof, nettop, Quartz, and AppKit.
+- **Linux** uses procfs and socket diagnostics. On Sway and Hyprland, Daemon Swarm reads window ownership directly from the compositor socket. These two collectors report window counts only. Input coverage depends on the desktop session.
+- **macOS** uses `libproc` for processes and sockets, `sysctl` for byte counters, and Quartz and AppKit for desktop activity. If counters are missing for a visible local connection, Daemon Swarm tries one persistent `nettop` stream. Coverage shows which source is available.
 
 On Linux and macOS, traffic is estimated from changes in receive counters. Both local endpoints must be identifiable. Run with `--check` on either system to test the available collectors.
 
