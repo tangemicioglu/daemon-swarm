@@ -28,7 +28,9 @@ python3 daemon-swarm.py
 
 If you use [uv](https://docs.astral.sh/uv/), `uv run --no-project daemon-swarm.py` also works.
 
-The browser opens automatically. Use `--no-browser` to print the local URL instead. Press Ctrl+C in the terminal to stop the server.
+The browser opens automatically. Use `--no-browser` to print the local URL instead. Background tabs stop refreshing the display while the server keeps collecting history. You can switch tabs, minimize the browser, or reload without losing the session.
+
+Closing the last viewer normally stops the server after a five-second grace period. Navigating away can also close the viewer. If the browser crashes or discards a tab without sending a close notification, the server may stay running. Press Ctrl+C in the terminal to stop it manually.
 
 ## Read the map
 

@@ -21,14 +21,15 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Daemon Swarm 1.12 | A local, read-only, live process map.
+"""Daemon Swarm 1.13 | A local, read-only, live process map.
 
 Run with Python 3.9+ on Windows, Linux or macOS. No packages required.
     Windows: py daemon-swarm.py
     macOS / Linux: python3 daemon-swarm.py
     With uv: uv run --no-project daemon-swarm.py
-The browser opens automatically. Press Ctrl+C to stop, or close the tab
-and the server will time out after 45 seconds (up to 125 if hidden).
+The browser opens automatically. Background tabs keep the server running.
+Closing the last viewer normally stops the server after five seconds.
+Press Ctrl+C to stop it manually if the browser exits without notifying it.
 Use --no-browser for a manual URL. Keep the printed session URL private.
 
 Distribution: share this file intact. No installer, pip packages, build
@@ -3225,6 +3226,28 @@ function placeTip(x,y){
  tip.style.left=clamp(x+14,8,W-tip.offsetWidth-8)+'px';
  tip.style.top=clamp(y+18,8,H-tip.offsetHeight-8)+'px';
 }
+// Each page has its own ID, including duplicates and reloads. Visibility,
+// sleep and frozen timers say nothing about whether a page still exists.
+const viewerId='__SWARM_VIEW__';
+function releaseViewer(id){
+ if(!/^[a-f0-9]{32}$/.test(id))return;
+ const path='close/'+id;
+ try{if(navigator.sendBeacon(path))return}catch{}
+ fetch(path,{method:'POST',keepalive:true}).catch(()=>{});
+}
+// A discarded document cannot send pagehide. On restoration retire its
+// previous ID only after the server has registered this replacement.
+try{
+ const previous=history.state?.swarmViewer;
+ history.replaceState({swarmViewer:viewerId},'');
+ if(document.wasDiscarded&&previous&&previous!==viewerId)releaseViewer(previous);
+}catch{}
+window.addEventListener('pagehide',e=>{
+ if(!e.persisted)releaseViewer(viewerId);
+});
+window.addEventListener('pageshow',e=>{
+ if(e.persisted){draw();refreshNow()}
+});
 function refreshNow(){
  epoch++;clearTimeout(pollID);poll();
 }
@@ -3246,14 +3269,15 @@ try{
 
 let pollID;
 async function poll(){
+ if(document.hidden)return;
  const stamp=epoch,startedAt=performance.now();
  try{
    const fetchJSON=async path=>{
-     const res=await fetch(path,{headers:{'X-Swarm':'1','X-Background':document.hidden?'1':'0'},cache:'no-store',signal:AbortSignal.timeout(6000)});
+     const res=await fetch(path,{headers:{'X-Swarm':'1'},cache:'no-store',signal:AbortSignal.timeout(6000)});
      if(!res.ok)throw Error(res.status);
      return res.json();
    };
-   const idle=paused||document.hidden;
+   const idle=paused;
    const [rows,data]=await Promise.all([fetchJSON(idle?'ping':'sample'),idle?null:fetchJSON('ipc/'+(windowSec===5&&$('rate').value==='10000'?10:windowSec)).catch(()=>null)]);
    if(stamp!==epoch)return;
    offline=false;
@@ -3266,7 +3290,7 @@ async function poll(){
      }
    }
  }catch(e){if(stamp===epoch)offline=true}
- finally{if(stamp===epoch){status();clearTimeout(pollID);pollID=setTimeout(poll,document.hidden?15000:paused?10000:Math.max(500,+$('rate').value-Math.floor(performance.now()-startedAt)))}}
+ finally{if(stamp===epoch&&!document.hidden){status();clearTimeout(pollID);pollID=setTimeout(poll,paused?10000:Math.max(500,+$('rate').value-Math.floor(performance.now()-startedAt)))}}
 }
 
 
@@ -3521,22 +3545,48 @@ def serve():
     history = LocalHistory()
     done = threading.Event()
     prefix = "/" + secrets.token_urlsafe(24) + "/"
-    last_request = time.monotonic()
-    started = False
-    hidden = False
+    # Never infer closure from silence. Only an explicit release of the
+    # final page starts a grace period for reloads and quick reopenings.
+    viewers = set()
+    viewer_lock = threading.Lock()
+    stop_at = None
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
+        def local_request(self):
+            return (self.headers.get("Host") == host and
+                    self.headers.get("Origin", origin) == origin and
+                    self.headers.get("Sec-Fetch-Site", "none") in ("none", "same-origin"))
+
+        def do_POST(self):
+            nonlocal stop_at
+            if not self.local_request() or self.headers.get("Origin") != origin:
+                return self.send_error(403)
+            route = prefix + "close/"
+            if not self.path.startswith(route):
+                return self.send_error(404)
+            viewer = self.path[len(route):]
+            with viewer_lock:
+                if viewer in viewers:
+                    viewers.remove(viewer)
+                    if not viewers:
+                        stop_at = time.monotonic() + 5
+            self.send_response(204)
+            self.end_headers()
+
         def do_GET(self):
-            nonlocal started, last_request, hidden
-            if (self.headers.get("Host") != host or
-                self.headers.get("Origin", origin) != origin or
-                self.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin")):
+            nonlocal stop_at
+            if not self.local_request():
                 return self.send_error(403)
             if self.path == prefix:
-                mime, content = "text/html", PAGE.replace("__HOST_OS__",OS_NAME).encode()
+                viewer = secrets.token_hex(16)
+                with viewer_lock:
+                    viewers.add(viewer)
+                    stop_at = None
+                mime = "text/html"
+                content = PAGE.replace("__HOST_OS__",OS_NAME).replace("__SWARM_VIEW__",viewer).encode()
             elif (self.path in (prefix + "sample", prefix + "ping", prefix + "tcp/60", prefix + "tcp/300", prefix + "tcp/1800", prefix+"coverage", prefix+"ipc/5", prefix+"ipc/10", prefix+"ipc/60", prefix+"ipc/300", prefix+"ipc/1800")
                   and self.headers.get("X-Swarm") == "1"):
                 try:
@@ -3557,8 +3607,6 @@ def serve():
                 mime = "application/json"
             else:
                 return self.send_error(404)
-            started, last_request = True, time.monotonic()
-            hidden = self.headers.get("X-Background") == "1"
             self.send_response(200)
             self.send_header("Content-Type", mime + "; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
@@ -3590,7 +3638,11 @@ def serve():
         if not args.no_browser:
             threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
         try:
-            while time.monotonic() - last_request < (125 if hidden else 45 if started else 180):
+            while True:
+                with viewer_lock:
+                    if stop_at is not None and time.monotonic() >= stop_at:
+                        print("Last viewer closed. Stopping Daemon Swarm.", flush=True)
+                        break
                 server.handle_request()
         except KeyboardInterrupt:
             pass
